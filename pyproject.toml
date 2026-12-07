@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qnx-mcp-copilot"
+version = "0.1.0"
+description = "Read-only QNX Neutrino 8.0 diagnostic copilot with MCP server, CLI, and Replay Simulator"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = []
+
+[project.scripts]
+qnx-mcp-copilot = "qnx_mcp_copilot.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["qnx_mcp_copilot*"]

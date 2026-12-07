@@ -1,0 +1,618 @@
+"""Diagnostic analyzers and QnxCopilotEngine for QNX Neutrino 8.0."""
+
+from __future__ import annotations
+
+import os
+import re
+from collections import Counter
+from typing import Any
+
+from .fixtures import SCENARIOS
+from .models import Finding, IncidentReport, ThreadRecord
+from .parsers import (
+    parse_pidin_channels,
+    parse_pidin_info,
+    parse_pidin_mem,
+    parse_pidin_threads,
+    parse_slog2info,
+    parse_traceprinter,
+)
+from .transports import QnxTransport
+
+SEVERITY_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
+SEVERITY_PENALTY = {"CRITICAL": 25, "HIGH": 12, "MEDIUM": 5, "LOW": 2}
+
+
+class QnxCopilotEngine:
+    """Core QNX Neutrino 8.0 diagnostic engine backed by a QnxTransport."""
+
+    def __init__(self, transport: QnxTransport) -> None:
+        self.transport = transport
+
+    def list_scenarios(self) -> list[str]:
+        """Return available Replay Simulator scenario names."""
+        return sorted(SCENARIOS.keys())
+
+    def evaluate_policy(self, command: str) -> dict[str, Any]:
+        """Evaluate a command against the transport's CommandPolicyGuard."""
+        decision = self.transport.policy_guard.evaluate(command)
+        return {
+            "transport": self.transport.name,
+            "decision": decision.to_dict(),
+            "audit_log_size": len(self.transport.policy_guard.audit_log),
+        }
+
+    def target_health(self) -> dict[str, Any]:
+        """Return parsed TargetInfo and basic resource utilization."""
+        snap = self.transport.fetch_snapshot()
+        info = parse_pidin_info(snap.get("pidin_info", ""))
+        threads = parse_pidin_threads(snap.get("pidin_threads", ""))
+        slog_entries = parse_slog2info(snap.get("slog2", ""))
+
+        free_pct = (
+            round((info.free_mem_kb / info.total_mem_kb) * 100.0, 1)
+            if info.total_mem_kb > 0
+            else 0.0
+        )
+        crit_logs = sum(1 for e in slog_entries if e.severity == "CRITICAL")
+        err_logs = sum(1 for e in slog_entries if e.severity == "ERROR")
+
+        return {
+            "transport": self.transport.name,
+            "mode": self.transport.mode,
+            "target": info.to_dict(),
+            "free_mem_pct": free_pct,
+            "thread_count": len(threads),
+            "critical_log_count": crit_logs,
+            "error_log_count": err_logs,
+        }
+
+    def process_tree(self) -> dict[str, Any]:
+        """Group threads by PID and return scheduling summary."""
+        snap = self.transport.fetch_snapshot()
+        threads = parse_pidin_threads(snap.get("pidin_threads", ""))
+        by_pid: dict[int, dict[str, Any]] = {}
+        for t in threads:
+            proc = by_pid.setdefault(
+                t.pid,
+                {
+                    "pid": t.pid,
+                    "primary_name": t.name,
+                    "max_priority": t.priority,
+                    "threads": [],
+                },
+            )
+            proc["max_priority"] = max(proc["max_priority"], t.priority)
+            proc["threads"].append(t.to_dict())
+
+        processes = sorted(by_pid.values(), key=lambda p: p["pid"])
+        return {
+            "transport": self.transport.name,
+            "process_count": len(processes),
+            "thread_count": len(threads),
+            "processes": processes,
+        }
+
+    def detect_priority_inversions(self) -> dict[str, Any]:
+        """Detect priority inversions where high-prio threads block on lower-prio holders."""
+        snap = self.transport.fetch_snapshot()
+        threads = parse_pidin_threads(snap.get("pidin_threads", ""))
+        thread_map: dict[tuple[int, int], ThreadRecord] = {
+            (t.pid, t.tid): t for t in threads
+        }
+
+        findings: list[Finding] = []
+        inversions: list[dict[str, Any]] = []
+
+        for waiter in threads:
+            if waiter.state not in {"MUTEX", "CONDVAR"} or not waiter.blocked_on:
+                continue
+
+            owner_match = re.search(r"pid:(\d+),tid:(\d+)", waiter.blocked_on)
+            if not owner_match:
+                continue
+
+            owner_pid = int(owner_match.group(1))
+            owner_tid = int(owner_match.group(2))
+            owner = thread_map.get((owner_pid, owner_tid))
+            if not owner or owner.priority >= waiter.priority:
+                continue
+
+            preemptors = [
+                t
+                for t in threads
+                if owner.priority < t.priority < waiter.priority
+                and t.state in {"RUNNING", "READY"}
+            ]
+            severity = "CRITICAL" if preemptors else "HIGH"
+            preemptor_names = [f"{p.name}(pid:{p.pid},prio:{p.priority})" for p in preemptors]
+
+            inversions.append(
+                {
+                    "waiter": waiter.to_dict(),
+                    "owner": owner.to_dict(),
+                    "preemptors": [p.to_dict() for p in preemptors],
+                    "severity": severity,
+                }
+            )
+            findings.append(
+                Finding(
+                    id=f"PRIO_INV_{waiter.pid}_{waiter.tid}",
+                    category="scheduling",
+                    severity=severity,
+                    title=(
+                        f"Priority inversion: {waiter.name} (prio {waiter.priority}) "
+                        f"blocked on {owner.name} (prio {owner.priority})"
+                    ),
+                    summary=(
+                        f"Thread {waiter.name} ({waiter.pid}:{waiter.tid}, prio {waiter.priority} {waiter.policy}) "
+                        f"is blocked in {waiter.state} on {waiter.blocked_on}, held by {owner.name} "
+                        f"({owner.pid}:{owner.tid}, prio {owner.priority} {owner.policy}). "
+                        + (
+                            f"Intermediate-priority threads preempting holder: {', '.join(preemptor_names)}."
+                            if preemptors
+                            else "No active intermediate preemptor observed in snapshot."
+                        )
+                    ),
+                    evidence=[
+                        f"Waiter: pid={waiter.pid} tid={waiter.tid} prio={waiter.priority} state={waiter.state} blocked_on={waiter.blocked_on}",
+                        f"Holder: pid={owner.pid} tid={owner.tid} prio={owner.priority} state={owner.state}",
+                    ]
+                    + [f"Preemptor: {name}" for name in preemptor_names],
+                    remediation=[
+                        "Enable PTHREAD_PRIO_INHERIT on the shared pthread_mutexattr_t",
+                        "Decouple low-priority telemetry from real-time sensor fusion locks via lock-free ring buffer",
+                    ],
+                    affected_entities=[
+                        f"{waiter.name}:{waiter.pid}",
+                        f"{owner.name}:{owner.pid}",
+                    ],
+                )
+            )
+
+        return {
+            "transport": self.transport.name,
+            "inversion_count": len(inversions),
+            "inversions": inversions,
+            "findings": [f.to_dict() for f in findings],
+        }
+
+    def audit_ipc_channels(self) -> dict[str, Any]:
+        """Audit QNX MsgSend/MsgReceive IPC channels and REPLY-blocked callers."""
+        snap = self.transport.fetch_snapshot()
+        channels = parse_pidin_channels(snap.get("pidin_channels", ""))
+        threads = parse_pidin_threads(snap.get("pidin_threads", ""))
+
+        reply_blocked = [t for t in threads if t.state == "REPLY"]
+        findings: list[Finding] = []
+        congested: list[dict[str, Any]] = []
+
+        for ch in channels:
+            waiting_clients = [
+                t
+                for t in reply_blocked
+                if t.blocked_on and t.blocked_on.startswith(f"{ch.pid}:{ch.chid}")
+            ]
+            is_congested = ch.queue_depth >= 8 or ch.avg_wait_us >= 5000.0 or len(waiting_clients) >= 3
+            if not is_congested:
+                continue
+
+            severity = "CRITICAL" if (ch.queue_depth >= 16 or ch.avg_wait_us >= 10000.0) else "HIGH"
+            congested.append(
+                {
+                    "channel": ch.to_dict(),
+                    "reply_blocked_threads": [t.to_dict() for t in waiting_clients],
+                    "severity": severity,
+                }
+            )
+            findings.append(
+                Finding(
+                    id=f"IPC_STALL_{ch.pid}_{ch.chid}",
+                    category="ipc",
+                    severity=severity,
+                    title=(
+                        f"IPC channel starvation on {ch.process_name} "
+                        f"({ch.path or f'chid:{ch.chid}'})"
+                    ),
+                    summary=(
+                        f"Channel {ch.pid}:{ch.chid} ({ch.process_name}) has queue_depth={ch.queue_depth}, "
+                        f"clients={ch.clients}, avg_wait={ch.avg_wait_us}us, with "
+                        f"{len(waiting_clients)} threads blocked in REPLY state."
+                    ),
+                    evidence=[
+                        f"Channel pid={ch.pid} chid={ch.chid} path={ch.path} queue_depth={ch.queue_depth} avg_wait_us={ch.avg_wait_us}",
+                    ]
+                    + [
+                        f"REPLY-blocked: {t.name} (pid={t.pid}, prio={t.priority}) -> {t.blocked_on}"
+                        for t in waiting_clients
+                    ],
+                    remediation=[
+                        f"Increase worker thread pool or use MsgReceivePulse/non-blocking pulses in {ch.process_name}",
+                        "Verify resource manager priority inheritance (_NTO_CHF_FIXED_PRIORITY disabled)",
+                    ],
+                    affected_entities=[ch.process_name] + [t.name for t in waiting_clients],
+                )
+            )
+
+        return {
+            "transport": self.transport.name,
+            "channel_count": len(channels),
+            "congested_count": len(congested),
+            "channels": [c.to_dict() for c in channels],
+            "congested_channels": congested,
+            "findings": [f.to_dict() for f in findings],
+        }
+
+    def correlate_slog2(self) -> dict[str, Any]:
+        """Parse and correlate slog2info entries by severity and subsystem."""
+        snap = self.transport.fetch_snapshot()
+        entries = parse_slog2info(snap.get("slog2", ""))
+        counts = Counter(e.severity for e in entries)
+        findings: list[Finding] = []
+
+        severe = [e for e in entries if e.severity in {"CRITICAL", "ERROR"}]
+        if severe:
+            highest = "CRITICAL" if counts.get("CRITICAL", 0) > 0 else "ERROR"
+            mapped_sev = "CRITICAL" if highest == "CRITICAL" else "HIGH"
+            findings.append(
+                Finding(
+                    id="SLOG2_CRITICAL_EVENTS",
+                    category="logs",
+                    severity=mapped_sev,
+                    title=f"slog2info recorded {len(severe)} CRITICAL/ERROR events",
+                    summary=(
+                        f"System log contains {counts.get('CRITICAL', 0)} CRITICAL, "
+                        f"{counts.get('ERROR', 0)} ERROR, and {counts.get('WARNING', 0)} WARNING entries."
+                    ),
+                    evidence=[
+                        f"[{e.severity}] {e.timestamp} {e.buffer} {e.code}: {e.message}"
+                        for e in severe
+                    ],
+                    remediation=[
+                        "Inspect full slog2 buffer with `slog2info -W -b <buffer>`",
+                    ],
+                    affected_entities=sorted({e.buffer for e in severe}),
+                )
+            )
+
+        return {
+            "transport": self.transport.name,
+            "total_entries": len(entries),
+            "severity_counts": dict(counts),
+            "entries": [e.to_dict() for e in entries],
+            "findings": [f.to_dict() for f in findings],
+        }
+
+    def diff_memory_leaks(self) -> dict[str, Any]:
+        """Diff two pidin mem snapshots (t0 vs t1) and check physical memory pressure."""
+        snap = self.transport.fetch_snapshot()
+        info = parse_pidin_info(snap.get("pidin_info", ""))
+        mem_t0 = parse_pidin_mem(snap.get("pidin_mem_t0", ""))
+        mem_t1 = parse_pidin_mem(snap.get("pidin_mem_t1", ""))
+
+        t0_map = {(r.pid, r.process_name, r.vaddr, r.region_type): r.size_kb for r in mem_t0}
+        diffs: list[dict[str, Any]] = []
+        findings: list[Finding] = []
+
+        for r in mem_t1:
+            key = (r.pid, r.process_name, r.vaddr, r.region_type)
+            prev_kb = t0_map.get(key, 0)
+            delta_kb = r.size_kb - prev_kb
+            growth_pct = round((delta_kb / prev_kb) * 100.0, 1) if prev_kb > 0 else 100.0
+            entry = {
+                "pid": r.pid,
+                "process_name": r.process_name,
+                "vaddr": r.vaddr,
+                "region_type": r.region_type,
+                "t0_kb": prev_kb,
+                "t1_kb": r.size_kb,
+                "delta_kb": delta_kb,
+                "growth_pct": growth_pct,
+            }
+            diffs.append(entry)
+
+            if delta_kb >= 16384 or (growth_pct >= 50.0 and delta_kb >= 4096):
+                sev = "CRITICAL" if delta_kb >= 131072 else "HIGH"
+                findings.append(
+                    Finding(
+                        id=f"MEM_LEAK_{r.pid}_{r.region_type.upper()}",
+                        category="memory",
+                        severity=sev,
+                        title=(
+                            f"Memory growth in {r.process_name} ({r.region_type}): "
+                            f"+{delta_kb} KB (+{growth_pct}%)"
+                        ),
+                        summary=(
+                            f"Process {r.process_name} (pid {r.pid}) {r.region_type} region at {r.vaddr} "
+                            f"grew from {prev_kb} KB to {r.size_kb} KB (+{delta_kb} KB)."
+                        ),
+                        evidence=[
+                            f"t0={prev_kb}KB -> t1={r.size_kb}KB (delta=+{delta_kb}KB, +{growth_pct}%)",
+                        ],
+                        remediation=[
+                            f"Audit {r.region_type} allocations/unmaps in {r.process_name}; verify shm_unlink() and munmap() paths",
+                            "Run `ls -la /dev/shmem` and `pidin -p <pid> mem` to track unfreed handles",
+                        ],
+                        affected_entities=[f"{r.process_name}:{r.pid}"],
+                    )
+                )
+
+        if info.total_mem_kb > 0 and (info.free_mem_kb / info.total_mem_kb) < 0.20:
+            free_pct = round((info.free_mem_kb / info.total_mem_kb) * 100.0, 1)
+            findings.append(
+                Finding(
+                    id="LOW_PHYSICAL_MEMORY",
+                    category="memory",
+                    severity="CRITICAL" if free_pct < 16.0 else "HIGH",
+                    title=f"Low physical memory: {free_pct}% free ({info.free_mem_kb} KB / {info.total_mem_kb} KB)",
+                    summary=(
+                        f"Target {info.hostname} has only {free_pct}% free physical RAM, risking ENOMEM failures."
+                    ),
+                    evidence=[f"FreeMem: {info.free_mem_kb}KB / {info.total_mem_kb}KB ({free_pct}%)"],
+                    remediation=["Reclaim leaked /dev/shmem objects and enforce rlimit / resource pool caps"],
+                    affected_entities=[info.hostname],
+                )
+            )
+
+        return {
+            "transport": self.transport.name,
+            "region_diffs": diffs,
+            "findings": [f.to_dict() for f in findings],
+        }
+
+    def scan_trace_anomalies(self) -> dict[str, Any]:
+        """Scan `traceprinter` kernel trace events for deadline misses, IRQ storms, and stalls."""
+        snap = self.transport.fetch_snapshot()
+        events = parse_traceprinter(snap.get("trace", ""))
+        findings: list[Finding] = []
+
+        deadline_misses = [e for e in events if e.event_type == "DEADLINE_MISS"]
+        if deadline_misses:
+            findings.append(
+                Finding(
+                    id="TRACE_DEADLINE_MISS",
+                    category="trace",
+                    severity="CRITICAL",
+                    title=f"Kernel trace captured {len(deadline_misses)} real-time deadline misses",
+                    summary="Control loop exceeded its scheduling budget in traceprinter output.",
+                    evidence=[
+                        f"t={e.timestamp_us}us cpu={e.cpu} pid={e.pid} tid={e.tid}: {e.detail}"
+                        for e in deadline_misses
+                    ],
+                    remediation=["Capture full ring with `tracelogger -r` and inspect preemption chain"],
+                    affected_entities=[f"pid:{e.pid}" for e in deadline_misses],
+                )
+            )
+
+        irq_events = [e for e in events if e.event_type == "INT_ENTR"]
+        if len(irq_events) >= 4:
+            findings.append(
+                Finding(
+                    id="TRACE_IRQ_BURST",
+                    category="trace",
+                    severity="HIGH",
+                    title=f"Interrupt burst detected ({len(irq_events)} INT_ENTR events in trace window)",
+                    summary="High-frequency hardware interrupts are preempting user-space resource managers.",
+                    evidence=[
+                        f"t={e.timestamp_us}us cpu={e.cpu}: {e.detail}"
+                        for e in irq_events[:5]
+                    ],
+                    remediation=[
+                        "Check ISR handler / InterruptAttachEvent() masking and IRQ affinity",
+                    ],
+                    affected_entities=["kernel-irq"],
+                )
+            )
+
+        slow_ipc = []
+        for e in events:
+            m_wait = re.search(r"wait_us=(\d+)", e.detail)
+            if m_wait and int(m_wait.group(1)) >= 5000:
+                slow_ipc.append((e, int(m_wait.group(1))))
+        if slow_ipc:
+            findings.append(
+                Finding(
+                    id="TRACE_SLOW_IPC",
+                    category="trace",
+                    severity="HIGH",
+                    title=f"Trace shows {len(slow_ipc)} high-latency MsgSend calls (>= 5000us)",
+                    summary="Kernel trace confirms long synchronous IPC blocking.",
+                    evidence=[
+                        f"t={e.timestamp_us}us pid={e.pid} wait_us={w}: {e.detail}"
+                        for e, w in slow_ipc
+                    ],
+                    remediation=["Profile server MsgReceive loop and offload blocking I/O"],
+                    affected_entities=[f"pid:{e.pid}" for e, _ in slow_ipc],
+                )
+            )
+
+        return {
+            "transport": self.transport.name,
+            "event_count": len(events),
+            "deadline_miss_count": len(deadline_misses),
+            "irq_entry_count": len(irq_events),
+            "findings": [f.to_dict() for f in findings],
+        }
+
+    def check_build_matrix(self, project_dir: str | None = None) -> dict[str, Any]:
+        """Inspect QNX SDP 8.0 build files for qcc/arch flags and Linux->QNX porting pitfalls."""
+        files: dict[str, str] = {}
+        source_mode = "snapshot"
+
+        if project_dir:
+            source_mode = "filesystem"
+            if os.path.isdir(project_dir):
+                for root, _, filenames in os.walk(project_dir):
+                    for fname in filenames:
+                        if fname in {"CMakeLists.txt", "Makefile"} or fname.endswith(
+                            (".c", ".cpp", ".h", ".hpp", ".cmake")
+                        ):
+                            fpath = os.path.join(root, fname)
+                            rel = os.path.relpath(fpath, project_dir)
+                            try:
+                                with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+                                    files[rel] = fh.read(32768)
+                            except OSError:
+                                continue
+        else:
+            snap = self.transport.fetch_snapshot()
+            files = dict(snap.get("build_files", {}))
+
+        findings: list[Finding] = []
+        combined = "\n".join(files.values())
+
+        if files:
+            if any(os.path.basename(k) in {"CMakeLists.txt", "Makefile"} for k in files):
+                if "_QNX_SOURCE" not in combined:
+                    findings.append(
+                        Finding(
+                            id="BUILD_MISSING_QNX_SOURCE",
+                            category="build",
+                            severity="MEDIUM",
+                            title="Missing -D_QNX_SOURCE feature test macro",
+                            summary="QNX Neutrino 8.0 POSIX/QNX extensions require -D_QNX_SOURCE in compiler flags.",
+                            evidence=["Checked build files; '_QNX_SOURCE' not found."],
+                            remediation=["Add add_compile_definitions(_QNX_SOURCE) or -D_QNX_SOURCE"],
+                            affected_entities=list(files.keys()),
+                        )
+                    )
+                if "socket" not in combined and "lsocket" not in combined:
+                    findings.append(
+                        Finding(
+                            id="BUILD_MISSING_LSOCKET",
+                            category="build",
+                            severity="MEDIUM",
+                            title="Missing -lsocket linker flag for QNX networking",
+                            summary="Unlike Linux glibc, QNX Neutrino separates BSD socket symbols into libsocket.",
+                            evidence=["Checked build files; neither '-lsocket' nor 'socket' link library found."],
+                            remediation=["Link against 'socket' (target_link_libraries(... PRIVATE socket) or -lsocket)"],
+                            affected_entities=list(files.keys()),
+                        )
+                    )
+            if "epoll_create" in combined or "epoll_wait" in combined or "sys/epoll.h" in combined:
+                findings.append(
+                    Finding(
+                        id="BUILD_LINUX_EPOLL_PORTING",
+                        category="build",
+                        severity="HIGH",
+                        title="Non-portable Linux epoll API detected in QNX source",
+                        summary="Linux epoll_create/epoll_wait is not native on QNX Neutrino 8.0.",
+                        evidence=["Found epoll reference in source files."],
+                        remediation=["Replace epoll with QNX ionotify(), select(), or native MsgReceive() pulses"],
+                        affected_entities=[k for k, v in files.items() if "epoll" in v],
+                    )
+                )
+            if "pthread_mutex" in combined and "PTHREAD_PRIO_INHERIT" not in combined:
+                findings.append(
+                    Finding(
+                        id="BUILD_NO_PRIO_INHERIT",
+                        category="build",
+                        severity="HIGH",
+                        title="Mutexes initialized without PTHREAD_PRIO_INHERIT",
+                        summary="Real-time QNX threads sharing mutexes without priority inheritance risk unbounded inversion.",
+                        evidence=["Found pthread_mutex usage without PTHREAD_PRIO_INHERIT."],
+                        remediation=["Call pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT)"],
+                        affected_entities=[k for k, v in files.items() if "pthread_mutex" in v],
+                    )
+                )
+
+        return {
+            "transport": self.transport.name,
+            "source_mode": source_mode,
+            "files_scanned": sorted(files.keys()),
+            "findings": [f.to_dict() for f in findings],
+        }
+
+    def generate_incident_report(self) -> dict[str, Any]:
+        """Run all analyzers, score target health 0-100, and build Markdown report."""
+        health = self.target_health()
+        prio = self.detect_priority_inversions()
+        ipc = self.audit_ipc_channels()
+        slog = self.correlate_slog2()
+        mem = self.diff_memory_leaks()
+        trace = self.scan_trace_anomalies()
+        build = self.check_build_matrix()
+
+        raw_findings = (
+            prio["findings"]
+            + ipc["findings"]
+            + slog["findings"]
+            + mem["findings"]
+            + trace["findings"]
+            + build["findings"]
+        )
+        findings = [Finding(**f) for f in raw_findings]
+        findings.sort(key=lambda f: SEVERITY_RANK.get(f.severity, 0), reverse=True)
+
+        penalty = sum(SEVERITY_PENALTY.get(f.severity, 0) for f in findings)
+        health_score = max(0, min(100, 100 - penalty))
+
+        if health_score < 50 or any(f.severity == "CRITICAL" for f in findings):
+            status = "CRITICAL"
+        elif health_score < 85 or findings:
+            status = "DEGRADED"
+        else:
+            status = "HEALTHY"
+
+        remediation_commands: list[str] = []
+        seen_rem: set[str] = set()
+        for f in findings:
+            for r in f.remediation:
+                if r not in seen_rem:
+                    seen_rem.add(r)
+                    remediation_commands.append(r)
+
+        if findings:
+            top = findings[0]
+            narrative = (
+                f"Target {health['target']['hostname']} ({health['target']['arch']}, QNX {health['target']['os_version']}) "
+                f"is in {status} state (score {health_score}/100) with {len(findings)} diagnostic findings. "
+                f"Primary issue: {top.title}. {top.summary}"
+            )
+        else:
+            narrative = (
+                f"Target {health['target']['hostname']} is HEALTHY (score 100/100) with no anomalies detected."
+            )
+
+        md_lines = [
+            f"# QNX Incident Report: {health['target']['hostname']}",
+            "",
+            f"- **Transport**: `{self.transport.name}` ({self.transport.mode})",
+            f"- **Status**: **{status}** (Health Score: **{health_score}/100**)",
+            f"- **Target**: `{health['target']['os_name']} {health['target']['os_version']}` (`{health['target']['arch']}`, {health['target']['cpu_count']} CPUs)",
+            f"- **Free Memory**: {health['free_mem_pct']}% ({health['target']['free_mem_kb']} KB / {health['target']['total_mem_kb']} KB)",
+            "",
+            "## Root Cause Narrative",
+            narrative,
+            "",
+            f"## Ranked Findings ({len(findings)})",
+        ]
+        for idx, f in enumerate(findings, start=1):
+            md_lines.append(f"### {idx}. [{f.severity}] {f.title}")
+            md_lines.append(f.summary)
+            for ev in f.evidence[:4]:
+                md_lines.append(f"- Evidence: `{ev}`")
+            md_lines.append("")
+
+        md_lines.append("## Recommended Remediations")
+        for rem in remediation_commands:
+            md_lines.append(f"- {rem}")
+
+        report = IncidentReport(
+            scenario_or_target=self.transport.name,
+            health_score=health_score,
+            status=status,
+            findings=findings,
+            root_cause_narrative=narrative,
+            remediation_commands=remediation_commands,
+            markdown_report="\n".join(md_lines),
+            summary_metrics={
+                "priority_inversions": prio["inversion_count"],
+                "congested_ipc_channels": ipc["congested_count"],
+                "critical_or_error_logs": health["critical_log_count"] + health["error_log_count"],
+                "trace_deadline_misses": trace["deadline_miss_count"],
+                "trace_irq_entries": trace["irq_entry_count"],
+                "total_findings": len(findings),
+            },
+        )
+        return report.to_dict()
