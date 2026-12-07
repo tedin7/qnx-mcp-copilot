@@ -18,6 +18,19 @@ Debugging real-time QNX Neutrino systems (ADAS sensor fusion, robotics resource 
 
 ---
 
+## Live Dashboard Screenshots
+
+### 1. Automotive ADAS Priority Inversion (`automotive_adas_inversion`)
+![QNX MCP Copilot ADAS Priority Inversion](docs/qnx_dashboard_adas_inversion.png)
+
+### 2. Robotics IPC Stall (`robotics_ipc_stall`)
+![QNX MCP Copilot Robotics IPC Stall](docs/qnx_dashboard_robotics_ipc.png)
+
+### 3. Safety-Critical Policy Guard & MCP JSON-RPC Playground
+![QNX MCP Copilot Policy Guard and MCP Playground](docs/qnx_dashboard_policy_mcp.png)
+
+---
+
 ## Architecture
 
 ```
