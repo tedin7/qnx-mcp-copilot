@@ -2,16 +2,16 @@
 
 **Level:** Intermediate  
 **Duration:** 15 minutes  
-**Prerequisites:** Python 3.10+, optional QNX SDP 8.0 + QEMU image (`x86_64` or `aarch64`), optional Claude Code or Cursor IDE.
+**Prerequisites:** Python 3.10+, optional free **QNX Everywhere** SDP 8.0 license + QEMU image (`x86_64` or `aarch64le`), optional VS Code / Claude Code / Cursor IDE.
 
 In this hands-on codelab, you will:
 1. Launch `qnx-mcp-copilot` in zero-hardware Replay Simulator mode.
-2. Wire an AI coding assistant (Claude Code / Cursor) to the 10-tool QNX MCP JSON-RPC 2.0 server.
-3. Diagnose three real-world QNX Neutrino 8.0 failure modes step by step:
-   - **Case A:** ADAS Priority Inversion (`MUTEX` contention + priority-28 preemption)
+2. Wire an AI coding assistant (VS Code Copilot / Claude Code / Cursor) to the 11-tool QNX MCP JSON-RPC 2.0 server.
+3. Diagnose three real-world QNX Neutrino 8.0 failure modes step by step and verify a closed-loop timing fix (`qnx_verify_determinism`):
+   - **Case A:** ADAS Priority Inversion (`MUTEX` contention + priority-28 preemption) -> Verified post-fix (`automotive_adas_verified`)
    - **Case B:** Robotics IPC Channel Stall (`MsgSend`/`MsgReceive` queue spike on `/dev/motor_ctrl`)
    - **Case C:** Edge AI `/dev/shmem` & Heap Memory Leak
-4. Verify the Safety-Critical Command Policy Guard before connecting to a live QNX 8.0 QEMU target over SSH or `qconn`.
+4. Catch QNX 7.x -> 8.0 breaking changes (`sched/aps.h`, `ClockPeriod()`, 32-bit `armle-v7`) and validate the Safety-Critical Command Policy Guard before connecting to a live QNX 8.0 QEMU target over SSH or `qconn`.
 
 ---
 
@@ -70,7 +70,7 @@ printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion
   | python3 -m qnx_mcp_copilot mcp --scenario automotive_adas_inversion
 ```
 
-You will see the `initialize` handshake and all **10 MCP tools** with full JSON Schemas.
+You will see the `initialize` handshake and all **11 MCP tools** with full JSON Schemas.
 
 ---
 
@@ -87,8 +87,16 @@ python3 -m qnx_mcp_copilot audit --scenario automotive_adas_inversion --format m
 2. `qnx_priority_inversion_detect` identifies that the mutex is held by `telemetry_uploader` at **priority 10 (RR)**, which has been preempted by `map_tile_loader` at **priority 28 (RR)**.
 3. `qnx_slog2_correlate` surfaces watchdog timeout warnings (`CRITICAL`/`WARNING`), and `qnx_trace_anomaly_scan` flags a deadline miss on the sensor-fusion loop.
 
-### Fix on QNX Neutrino 8.0
+### Fix & Closed-Loop Verification on QNX Neutrino 8.0
 Enable priority inheritance (`PTHREAD_PRIO_INHERIT`) on the shared mutex via `pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT)`, or decouple `telemetry_uploader` from the real-time fusion lock using a lock-free ring buffer.
+
+Then verify the fix in closed loop using `qnx_verify_determinism` (comparing `automotive_adas_inversion` against `automotive_adas_verified`):
+
+```bash
+python3 -m qnx_mcp_copilot audit --scenario automotive_adas_verified --format md
+```
+
+You will see the Health Score jump from **CRITICAL (<50/100)** to **HEALTHY (100/100)** with zero mutex inversions and zero deadline misses.
 
 ---
 
@@ -139,9 +147,9 @@ python3 -m qnx_mcp_copilot policy-check 'pidin; rm -rf /'
 
 ---
 
-## Step 7: Boot QNX 8.0 QEMU & Attach Live (2 Minutes)
+## Step 7: Boot QNX 8.0 QEMU (`QNX Everywhere`) & Attach Live (2 Minutes)
 
-When you have QNX SDP 8.0 installed (`source ~/qnx800/qnxsdp-env.sh`), boot a QNX 8.0 x86_64 QEMU image with host port forwarding for SSH (`2222 -> 22`) and `qconn` (`8000 -> 8000`):
+When you have QNX SDP 8.0 installed (`source ~/qnx800/qnxsdp-env.sh` on Ubuntu 22.04/24.04 or Windows 11/WSL2; macOS users should run SDP 8.0 inside a Linux Docker container), build or boot a QNX 8.0 `x86_64` QEMU image (`mkqnximage --type=qemu` or the official QNX Quick Start Target Image) with host port forwarding for SSH (`2222 -> 22`) and `qconn` (`8000 -> 8000`):
 
 ```bash
 qemu-system-x86_64 \
@@ -152,20 +160,24 @@ qemu-system-x86_64 \
   -nographic
 ```
 
+### Common QNX 8.0 QEMU Setup Notes
+- **SSH & IP Discovery:** Run `ifconfig` on the QEMU serial console to confirm `vtnet0`/`em0` networking and verify `sshd` is active with your public key in `~/.ssh/authorized_keys` (`BatchMode=yes` requires key auth).
+- **Older QSTI `805r1` TLS Note:** If an older QNX Quick Start Target Image (`805r1` or earlier) makes outbound HTTPS calls, update/patch the eMudhra CA certificate bundle on the target.
+
 Once the QNX target boots, attach `qnx-mcp-copilot` live:
 
 ```bash
 # Live audit over SSH
 python3 -m qnx_mcp_copilot audit --ssh qnxuser@127.0.0.1:2222 --format md --out live_incident.md
 
-# Or live MCP server for Claude Code / Cursor
+# Or live MCP server for Claude Code / Cursor / VS Code Copilot
 python3 -m qnx_mcp_copilot mcp --ssh qnxuser@127.0.0.1:2222
 
 # Or live qconn adapter
 python3 -m qnx_mcp_copilot mcp --qconn 127.0.0.1:8000
 ```
 
-You can also audit your C/C++ project before cross-compiling with `qcc`:
+You can also audit your C/C++ project before cross-compiling with `qcc -Vgcc_ntoaarch64le` or `-Vgcc_ntox86_64` (catches discontinued QNX 7.x APS `sched/aps.h`, removed `ClockPeriod()`, dropped 32-bit `armle-v7`, and Linux `epoll`/`sched_setaffinity`):
 
 ```bash
 python3 -m qnx_mcp_copilot check-build /path/to/your/qnx_app

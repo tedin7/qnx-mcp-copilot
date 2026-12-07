@@ -14,7 +14,7 @@
   python3 -m qnx_mcp_copilot demo --port 8765
   ```
 - **Voiceover / Callout:**
-  "Debugging real-time QNX Neutrino 8.0 targets means correlating `pidin` thread priorities, `MsgSend` IPC queues, `slog2info` logs, `pidin mem` diffs, and `traceprinter` events. QNX MCP Copilot turns all of that into 10 structured MCP tools plus an embedded dark-mode dashboard with zero external dependencies."
+  "Debugging real-time QNX Neutrino 8.0 targets means correlating `pidin` thread priorities, `MsgSend` IPC queues, `slog2info` logs, `pidin mem` diffs, and `traceprinter` events. QNX MCP Copilot turns all of that into 11 structured MCP tools plus an embedded dark-mode dashboard with zero external dependencies, sitting cleanly beside BlackBerry's QNX Toolkit for VS Code."
 - **Visual Callout:** Highlight the printed `.mcp.json` snippet and `http://127.0.0.1:8765`.
 
 ### Scene 2 (0:25 - 1:05) - ADAS Priority Inversion Diagnosis in Browser
@@ -31,9 +31,9 @@
 
 ### Scene 4 (1:35 - 2:05) - Safety-Critical Policy Guard & Live MCP Console
 - **Visual:** Scroll to the Safety-Critical Policy Guard Tester and Interactive MCP JSON-RPC Console.
-- **Action:** Click `pidin threads` (allowed), then click `slay -9 (blocked)` and `shell injection (blocked)`. Then click `Call MCP Tool` for `qnx_incident_report`.
+- **Action:** Click `pidin threads` (allowed), then click `slay -9 (blocked)` and `shell injection (blocked)`. Then click `Call MCP Tool` for `qnx_verify_determinism`.
 - **Voiceover / Callout:**
-  "An AI assistant must never run destructive commands on a safety-critical QNX target. Every SSH or `qconn` command passes through `CommandPolicyGuard`, allowing read-only diagnostics while blocking `slay`, `shutdown`, and shell metacharacters. Right below, the live MCP JSON-RPC 2.0 console lets you test any of the 10 tools."
+  "An AI assistant must never run destructive commands on a safety-critical QNX target. Every SSH or `qconn` command passes through `CommandPolicyGuard`, allowing read-only diagnostics while blocking `slay`, `shutdown`, and shell metacharacters. Right below, the live MCP JSON-RPC 2.0 console runs `qnx_verify_determinism` to prove our `PTHREAD_PRIO_INHERIT` fix raises Health Score from CRITICAL to 100/100."
 
 ### Scene 5 (2:05 - 2:45) - CLI Audit, Build Matrix Check & Live QNX 8.0 QEMU Ready
 - **Visual:** Terminal window.
@@ -44,7 +44,7 @@
   python3 -m qnx_mcp_copilot mcp --scenario automotive_adas_inversion
   ```
 - **Voiceover / Callout:**
-  "From the CLI, engineers can export Markdown incident reports, audit C/C++ codebases for QNX SDP 8.0 portability (`epoll`, `-lsocket`, `_QNX_SOURCE`), or attach directly to a live QNX 8.0 QEMU target via `--ssh` or `--qconn`. Built in pure Python 3.10+ stdlib with a 15-minute Codelab included. Thank you!"
+  "From the CLI, engineers can export Markdown incident reports, catch QNX 7.x to 8.0 breaking changes (discontinued APS, removed `ClockPeriod()`, 32-bit `armle-v7`, Linux `epoll`, `-lsocket`), or attach directly to a live QNX 8.0 QEMU target via `--ssh` or `--qconn`. Built in pure Python 3.10+ stdlib with a 15-minute Codelab included. Thank you!"
 
 ---
 
@@ -55,6 +55,6 @@
 - **Track / Category:** `Developer Tooling & Host Tools` + `Best Codelab / Tutorial`
 - **Built With:** `python`, `qnx`, `qnx-neutrino-8`, `mcp`, `json-rpc`, `qemu`, `ssh`, `qconn`, `html5`
 - **Elevator Pitch:**
-  QNX MCP Copilot is a zero-dependency Python 3.10+ Model Context Protocol (MCP) JSON-RPC 2.0 server, embedded dark-mode Web Dashboard, and CLI for QNX Neutrino 8.0 real-time debugging. It exposes 10 structured diagnostic tools (priority inversion detection, `MsgSend`/`MsgReceive` IPC channel auditing, `slog2info` correlation, `pidin mem` leak diffing, `traceprinter` anomaly scanning, and QNX SDP 8.0 build matrix checking) behind a strict read-only `CommandPolicyGuard` that works both in zero-hardware replay mode and against live QNX 8.0 QEMU/hardware targets via SSH or `qconn`.
+  QNX MCP Copilot is a zero-dependency Python 3.10+ Model Context Protocol (MCP) JSON-RPC 2.0 server, embedded dark-mode Web Dashboard, and CLI for QNX Neutrino 8.0 real-time debugging. It exposes 11 structured diagnostic tools (priority inversion detection, `MsgSend`/`MsgReceive` IPC channel auditing, `slog2info` correlation, `pidin mem` leak diffing, `traceprinter` anomaly scanning, QNX 8.0 breaking-change guardrails, and closed-loop determinism verification) behind a strict read-only `CommandPolicyGuard` that works both in zero-hardware replay mode and against live QNX 8.0 QEMU/hardware targets via SSH or `qconn`.
 - **What's Next:**
   Add live streaming `tracelogger` `.kev` binary decoding and automated `PTHREAD_PRIO_INHERIT` patch suggestions directly inside IDE pull requests.

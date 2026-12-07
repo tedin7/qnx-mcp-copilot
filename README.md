@@ -10,11 +10,15 @@ Built for the **QNX Global Hackathon** (Developer Tooling & Host Tools + Best Co
 
 Debugging real-time QNX Neutrino systems (ADAS sensor fusion, robotics resource managers, edge AI inference) requires correlating `pidin` thread states, `MsgSend`/`MsgReceive` IPC channel queues, `slog2info` logs, `pidin mem` snapshots, and `traceprinter` kernel events simultaneously.
 
-`qnx-mcp-copilot` exposes all of those diagnostics as **10 structured MCP (Model Context Protocol) tools** over JSON-RPC 2.0, paired with:
+`qnx-mcp-copilot` exposes all of those diagnostics as **11 structured MCP (Model Context Protocol) tools** over JSON-RPC 2.0, paired with:
 - A **Safety-Critical Command Policy Guard** (strict read-only allowlist + shell metacharacter blocking + append-only audit log) so an AI assistant can never run `slay`, `rm`, `shutdown`, or command injection on a live QNX target.
-- A **Deterministic Replay Simulator** with 3 realistic QNX Neutrino 8.0 incident scenarios so judges and developers can test everything in 10 seconds with zero hardware.
-- **Live Target Transports** (`SshQnxTransport` and `QconnTransport`) for real QNX 8.0 QEMU VMs or hardware boards.
+- A **QNX 8.0 Truth & Breaking-Change Guardrail** (`qnx_build_matrix_check`) that catches QNX 7.x->8.0 pitfalls LLMs commonly hallucinate: discontinued Adaptive Partitioning (`sched/aps.h`), removed `ClockPeriod()`, dropped 32-bit `armle-v7`/`ntox86` targets, and Linux `epoll`/`sched_setaffinity` patterns.
+- A **Closed-Loop Determinism Verifier** (`qnx_verify_determinism`) that compares before/after target snapshots to prove priority inversions and deadline misses are resolved.
+- A **Deterministic Replay Simulator** with 4 realistic QNX Neutrino 8.0 scenarios (`automotive_adas_inversion`, `automotive_adas_verified`, `robotics_ipc_stall`, `edge_ai_shmem_leak`) so judges and developers can test everything in 10 seconds with zero hardware.
+- **Live Target Transports** (`SshQnxTransport` and `QconnTransport`) for real QNX 8.0 QEMU VMs (`mkqnximage --type=qemu` or QSTI) or hardware boards (`x86_64`, `aarch64le`).
 - An **Embedded Dark-Mode Web Dashboard** with Health Score gauge, Thread Priority & Mutex Blocking table, IPC Channel Queue heatmap, `slog2` Severity Timeline, Memory Growth Diff table, Interactive Policy Guard tester, and Interactive MCP JSON-RPC Playground.
+
+Built to **complement BlackBerry's QNX Toolkit for Visual Studio Code and Momentics IDE**: QNX MCP Copilot brings bounded, deterministic QNX 8.0 telemetry into VS Code Copilot, Claude Code, Cursor, or any MCP-compatible host without putting non-deterministic AI inference on the real-time target.
 
 ---
 
@@ -42,7 +46,7 @@ Debugging real-time QNX Neutrino systems (ADAS sensor fusion, robotics resource 
                     MCP JSON-RPC 2.0 (stdio / HTTP)
                                 |
 +-------------------------------v-----------------------------------+
-|  mcp_server.py (10 Structured Tools + JSON Schemas)               |
+|  mcp_server.py (11 Structured Tools + JSON Schemas)               |
 |  web_ui.py     (ThreadingHTTPServer + Dark-Mode Dashboard)        |
 |  cli.py        (demo | mcp | audit | check-build | policy-check)  |
 +-------------------------------+-----------------------------------+
@@ -60,7 +64,7 @@ Debugging real-time QNX Neutrino systems (ADAS sensor fusion, robotics resource 
           |                     |                     |
 +---------v---------+ +---------v---------+ +---------v---------+
 | ReplaySimulator   | | SshQnxTransport   | | QconnTransport    |
-| (3 QNX 8.0 Cases) | | (QNX 8.0 QEMU/HW) | | (TCP :8000)       |
+| (4 QNX 8.0 Cases) | | (QNX 8.0 QEMU/HW) | | (TCP :8000)       |
 +-------------------+ +-------------------+ +-------------------+
 ```
 
@@ -99,9 +103,9 @@ python3 -m qnx_mcp_copilot mcp --scenario automotive_adas_inversion
 
 ---
 
-## Connecting to a Real QNX 8.0 QEMU Target
+## Connecting to a Real QNX 8.0 QEMU Target (`QNX Everywhere`)
 
-When running a QNX Neutrino 8.0 x86_64 or aarch64 QEMU target with SSH or `qconn` enabled:
+When running a QNX Neutrino 8.0 `x86_64` or `aarch64le` QEMU target (via `mkqnximage --type=qemu` or the official QNX Quick Start Target Image) with SSH or `qconn` enabled:
 
 ```bash
 # Via SSH (BatchMode, read-only policy-enforced commands)
@@ -111,6 +115,14 @@ python3 -m qnx_mcp_copilot audit --ssh qnxuser@127.0.0.1:2222 --format md --out 
 # Via qconn (default port 8000)
 python3 -m qnx_mcp_copilot mcp --qconn 192.168.10.50:8000
 ```
+
+### Host OS & Environment Compatibility
+
+| Component | Supported Platforms / Versions |
+|---|---|
+| **QNX MCP Copilot Host** | Python 3.10+ stdlib-only (Linux, macOS, Windows 11 / WSL2) |
+| **QNX SDP 8.0 Toolchain** | Ubuntu 22.04/24.04 or Windows 11/WSL2 natively; macOS via Linux Docker container |
+| **QNX Target** | QNX OS 8.0 (`8.0.x`) on QEMU (`x86_64`) or hardware (`aarch64le`, e.g. Raspberry Pi 4/5) |
 
 ---
 
@@ -139,7 +151,7 @@ For a live QNX 8.0 QEMU target over SSH, replace `"--scenario", "automotive_adas
 
 ---
 
-## MCP Tools Reference (10 Tools)
+## MCP Tools Reference (11 Tools)
 
 | Tool Name | Purpose | Arguments |
 |---|---|---|
@@ -150,9 +162,10 @@ For a live QNX 8.0 QEMU target over SSH, replace `"--scenario", "automotive_adas
 | `qnx_slog2_correlate` | Correlates `slog2info` entries by severity, buffer, and error code | `{}` |
 | `qnx_memory_leak_diff` | Diffs two `pidin mem` snapshots (`heap`, `mmap`, `/dev/shmem`) | `{}` |
 | `qnx_trace_anomaly_scan` | Scans `traceprinter` kernel events for deadline misses and IRQ bursts | `{}` |
-| `qnx_build_matrix_check` | Audits C/C++ build files for QNX SDP 8.0 flags, `-lsocket`, `epoll` pitfalls | `{"project_dir": "..."}` (optional) |
+| `qnx_build_matrix_check` | Audits C/C++ build files for QNX 8.0 breaking changes (`APS`, `ClockPeriod()`, `armle-v7`), `-lsocket`, `epoll`, `sched_setaffinity` | `{"project_dir": "..."}` (optional) |
 | `qnx_policy_guard` | Evaluates a shell command against the read-only safety allowlist | `{"command": "..."}` (required) |
 | `qnx_incident_report` | Unified incident report (0-100 score, ranked findings, Markdown report) | `{}` |
+| `qnx_verify_determinism` | Closed-loop before/after verification comparing a baseline fault against a post-fix or live target | `{"baseline_scenario": "...", "verified_scenario": "..."}` (optional) |
 
 ---
 

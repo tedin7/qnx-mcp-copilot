@@ -212,9 +212,82 @@ SCENARIOS: dict[str, dict[str, Any]] = {
                 "cmake_minimum_required(VERSION 3.22)\n"
                 "project(edge_ai_node LANGUAGES CXX)\n"
                 "set(CMAKE_CXX_COMPILER qcc)\n"
-                "add_compile_options(-Vgcc_ntoarmv8 -D_QNX_SOURCE)\n"
+                "add_compile_options(-Vgcc_ntoaarch64le -D_QNX_SOURCE)\n"
                 "add_executable(onnx_runtime src/infer.cpp)\n"
                 "target_link_libraries(onnx_runtime PRIVATE socket m)\n"
+            ),
+        },
+    },
+    "automotive_adas_verified": {
+        "description": (
+            "Post-fix QNX 8.0 aarch64 ADAS ECU after enabling PTHREAD_PRIO_INHERIT: "
+            "lidar_fusion (prio 63) meets 33.3ms real-time budget with zero inversions "
+            "and zero deadline misses."
+        ),
+        "pidin_info": (
+            "QNX CPU:AARCH64 Release:8.0.0 FreeMem:2450MB/4096MB\n"
+            "Hostname: adas-ecu-01\n"
+            "CPUs: 8\n"
+            "Uptime: 14520s\n"
+            "KernelBuild: QNX800-ntoaarch64le-2026.10-safety\n"
+        ),
+        "pidin_threads": (
+            "# pid tid name priority policy state blocked_on cpu_ms\n"
+            "101 1 procnto-smp-instr 255 FIFO RUNNING - 12452.1\n"
+            "204 1 lidar_fusion 63 FIFO RUNNING - 3845.2\n"
+            "204 2 radar_ingest 60 FIFO RECEIVE - 2110.8\n"
+            "205 1 path_planner 55 FIFO READY - 1830.1\n"
+            "310 1 map_tile_loader 28 FIFO READY - 6425.0\n"
+            "310 2 map_decompress 28 RR READY - 4112.4\n"
+            "412 1 telemetry_uploader 10 RR RECEIVE - 191.0\n"
+            "412 2 telemetry_uploader 63 RR READY - 848.2\n"
+            "501 1 watchdog_mgr 70 FIFO NANOSLEEP - 412.6\n"
+        ),
+        "pidin_channels": (
+            "# pid chid process_name queue_depth clients avg_wait_us path\n"
+            "204 1 lidar_fusion 0 3 42.0 /dev/adas/lidar\n"
+            "205 1 path_planner 0 2 55.0 /dev/adas/planner\n"
+            "412 1 telemetry_uploader 1 1 85.0 /dev/adas/telemetry\n"
+        ),
+        "pidin_mem_t0": (
+            "# pid process_name vaddr size_kb region_type\n"
+            "204 lidar_fusion 0x10000000 65536 heap\n"
+            "204 lidar_fusion 0x20000000 131072 shmem\n"
+            "310 map_tile_loader 0x30000000 98304 mmap\n"
+        ),
+        "pidin_mem_t1": (
+            "# pid process_name vaddr size_kb region_type\n"
+            "204 lidar_fusion 0x10000000 65536 heap\n"
+            "204 lidar_fusion 0x20000000 131072 shmem\n"
+            "310 map_tile_loader 0x30000000 98304 mmap\n"
+        ),
+        "slog2": (
+            "2026-12-07T06:45:00.012Z adas_fusion.204 INFO WD_100 Frame processing latency 4.8ms within 33.3ms budget\n"
+            "2026-12-07T06:45:00.120Z telemetry.412 INFO NET_200 PTHREAD_PRIO_INHERIT boosted lock holder cleanly\n"
+        ),
+        "trace": (
+            "# timestamp_us cpu class type pid tid detail\n"
+            "2000100 0 KER_CALL SYNC_MUTEX_LOCK 204 1 mtx=0x7f881040 prio_inherit=63\n"
+            "2000112 0 KER_EXIT SYNC_MUTEX_LOCK 204 1 wait_us=12\n"
+            "2004900 0 CONTROL FRAME_COMPLETE 204 1 budget_us=33300 actual_us=4800\n"
+        ),
+        "build_files": {
+            "CMakeLists.txt": (
+                "cmake_minimum_required(VERSION 3.22)\n"
+                "project(adas_fusion LANGUAGES CXX)\n"
+                "set(CMAKE_CXX_COMPILER qcc)\n"
+                "add_compile_options(-Vgcc_ntoaarch64le -D_QNX_SOURCE)\n"
+                "add_executable(lidar_fusion src/fusion.cpp)\n"
+                "target_link_libraries(lidar_fusion PRIVATE socket m)\n"
+            ),
+            "src/fusion.cpp": (
+                "#include <pthread.h>\n"
+                "void init_lock(pthread_mutex_t *m) {\n"
+                "  pthread_mutexattr_t attr;\n"
+                "  pthread_mutexattr_init(&attr);\n"
+                "  pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);\n"
+                "  pthread_mutex_init(m, &attr);\n"
+                "}\n"
             ),
         },
     },

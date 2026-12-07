@@ -17,7 +17,7 @@ from .parsers import (
     parse_slog2info,
     parse_traceprinter,
 )
-from .transports import QnxTransport
+from .transports import QnxTransport, ReplaySimulatorTransport
 
 SEVERITY_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
 SEVERITY_PENALTY = {"CRITICAL": 25, "HIGH": 12, "MEDIUM": 5, "LOW": 2}
@@ -515,6 +515,76 @@ class QnxCopilotEngine:
                         affected_entities=[k for k, v in files.items() if "pthread_mutex" in v],
                     )
                 )
+            if "sched/aps.h" in combined or "SCHED_APS_" in combined:
+                findings.append(
+                    Finding(
+                        id="BUILD_QNX8_DISCONTINUED_APS",
+                        category="build",
+                        severity="HIGH",
+                        title="Discontinued QNX 7.x Adaptive Partitioning (APS) API detected",
+                        summary="QNX OS 8.0 discontinued Adaptive Partitioning (APS); legacy sched/aps.h calls will fail to compile or run.",
+                        evidence=["Found 'sched/aps.h' or 'SCHED_APS_' in project files."],
+                        remediation=[
+                            "Migrate to QNX 8.0 priority-based scheduling, SCHED_SPORADIC budgets, or QNX Containers",
+                        ],
+                        affected_entities=[
+                            k for k, v in files.items() if "sched/aps.h" in v or "SCHED_APS_" in v
+                        ],
+                    )
+                )
+            if re.search(r"\bClockPeriod\s*\(", combined):
+                findings.append(
+                    Finding(
+                        id="BUILD_QNX8_REMOVED_CLOCKPERIOD",
+                        category="build",
+                        severity="HIGH",
+                        title="Removed QNX 7.x ClockPeriod() syscall detected",
+                        summary="ClockPeriod() returns ENOTSUP ('Not supported') on QNX OS 8.0.",
+                        evidence=["Found ClockPeriod(...) call in source files."],
+                        remediation=[
+                            "Replace ClockPeriod() with clock_gettime(), ClockCycles(), or timer_create()",
+                        ],
+                        affected_entities=[
+                            k for k, v in files.items() if re.search(r"\bClockPeriod\s*\(", v)
+                        ],
+                    )
+                )
+            if re.search(r"(armle-v7|gcc_ntoarm(?!v8|64)|gcc_ntox86(?!_64))", combined):
+                findings.append(
+                    Finding(
+                        id="BUILD_QNX8_32BIT_TARGET_DROPPED",
+                        category="build",
+                        severity="HIGH",
+                        title="Dropped 32-bit QNX target architecture detected",
+                        summary="QNX OS 8.0 dropped 32-bit armle-v7 and x86 targets in favor of 64-bit architectures.",
+                        evidence=["Found 32-bit target specifier (armle-v7 / ntoarm / ntox86)."],
+                        remediation=[
+                            "Target 64-bit QNX 8.0 toolchains: qcc -Vgcc_ntoaarch64le, -Vgcc_ntox86_64, or -Vgcc_ntoriscv64",
+                        ],
+                        affected_entities=[
+                            k
+                            for k, v in files.items()
+                            if re.search(r"(armle-v7|gcc_ntoarm(?!v8|64)|gcc_ntox86(?!_64))", v)
+                        ],
+                    )
+                )
+            if re.search(r"\bsched_setaffinity\s*\(", combined):
+                findings.append(
+                    Finding(
+                        id="BUILD_LINUX_SCHED_SETAFFINITY",
+                        category="build",
+                        severity="MEDIUM",
+                        title="Linux-specific sched_setaffinity() detected",
+                        summary="sched_setaffinity() is a Linux glibc API; QNX Neutrino 8.0 uses ThreadCtl runmasks for CPU pinning.",
+                        evidence=["Found sched_setaffinity(...) call in source files."],
+                        remediation=[
+                            "Replace sched_setaffinity() with ThreadCtl(_NTO_TCTL_RUNMASK, ...)",
+                        ],
+                        affected_entities=[
+                            k for k, v in files.items() if re.search(r"\bsched_setaffinity\s*\(", v)
+                        ],
+                    )
+                )
 
         return {
             "transport": self.transport.name,
@@ -616,3 +686,68 @@ class QnxCopilotEngine:
             },
         )
         return report.to_dict()
+
+    def verify_determinism(
+        self,
+        baseline_scenario: str = "automotive_adas_inversion",
+        verified_scenario: str | None = None,
+    ) -> dict[str, Any]:
+        """Compare a baseline fault state against a post-fix or live target state."""
+        baseline_engine = QnxCopilotEngine(ReplaySimulatorTransport(baseline_scenario))
+        baseline_report = baseline_engine.generate_incident_report()
+
+        if verified_scenario:
+            target_engine = QnxCopilotEngine(ReplaySimulatorTransport(verified_scenario))
+        elif (
+            self.transport.mode == "replay"
+            and self.transport.name == f"replay:{baseline_scenario}"
+            and "automotive_adas_verified" in SCENARIOS
+        ):
+            target_engine = QnxCopilotEngine(ReplaySimulatorTransport("automotive_adas_verified"))
+        else:
+            target_engine = self
+
+        verified_report = target_engine.generate_incident_report()
+        b_metrics = baseline_report["summary_metrics"]
+        v_metrics = verified_report["summary_metrics"]
+
+        health_delta = verified_report["health_score"] - baseline_report["health_score"]
+        inversions_resolved = max(0, b_metrics["priority_inversions"] - v_metrics["priority_inversions"])
+        deadlines_resolved = max(0, b_metrics["trace_deadline_misses"] - v_metrics["trace_deadline_misses"])
+        ipc_resolved = max(0, b_metrics["congested_ipc_channels"] - v_metrics["congested_ipc_channels"])
+
+        determinism_verified = (
+            v_metrics["priority_inversions"] == 0
+            and v_metrics["trace_deadline_misses"] == 0
+            and v_metrics["congested_ipc_channels"] == 0
+            and verified_report["health_score"] >= 85
+        )
+
+        return {
+            "transport": target_engine.transport.name,
+            "baseline": {
+                "target": baseline_report["scenario_or_target"],
+                "status": baseline_report["status"],
+                "health_score": baseline_report["health_score"],
+                "metrics": b_metrics,
+            },
+            "verified": {
+                "target": verified_report["scenario_or_target"],
+                "status": verified_report["status"],
+                "health_score": verified_report["health_score"],
+                "metrics": v_metrics,
+            },
+            "deltas": {
+                "health_score_delta": health_delta,
+                "priority_inversions_resolved": inversions_resolved,
+                "deadline_misses_resolved": deadlines_resolved,
+                "congested_ipc_channels_resolved": ipc_resolved,
+            },
+            "determinism_verified": determinism_verified,
+            "summary": (
+                f"Closed-loop check ({baseline_report['scenario_or_target']} -> {verified_report['scenario_or_target']}): "
+                f"health {baseline_report['health_score']} -> {verified_report['health_score']} "
+                f"(+{health_delta}), inversions resolved={inversions_resolved}, "
+                f"deadline misses resolved={deadlines_resolved}, verified={determinism_verified}."
+            ),
+        }

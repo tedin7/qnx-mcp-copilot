@@ -38,18 +38,18 @@ class TestMcpServer(unittest.TestCase):
         notif_resp = handle_request({"jsonrpc": "2.0", "method": "notifications/initialized"}, self.engine)
         self.assertIsNone(notif_resp)
 
-    def test_tools_list_has_10_tools(self) -> None:
+    def test_tools_list_has_11_tools(self) -> None:
         resp = handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, self.engine)
         assert resp is not None
         tools = resp["result"]["tools"]
-        self.assertEqual(len(tools), 10)
-        self.assertEqual(len(TOOL_DEFINITIONS), 10)
+        self.assertEqual(len(tools), 11)
+        self.assertEqual(len(TOOL_DEFINITIONS), 11)
         for t in tools:
             self.assertIn("name", t)
             self.assertIn("description", t)
             self.assertIn("inputSchema", t)
 
-    def test_tools_call_all_10_tools(self) -> None:
+    def test_tools_call_all_11_tools(self) -> None:
         tool_args = {
             "qnx_target_health": {},
             "qnx_process_tree": {},
@@ -61,6 +61,7 @@ class TestMcpServer(unittest.TestCase):
             "qnx_build_matrix_check": {"project_dir": str(REPO_ROOT / "examples" / "sample_qnx_sensor_node")},
             "qnx_policy_guard": {"command": "pidin info"},
             "qnx_incident_report": {},
+            "qnx_verify_determinism": {"baseline_scenario": "automotive_adas_inversion"},
         }
         self.assertEqual(set(tool_args.keys()), {t["name"] for t in TOOL_DEFINITIONS})
         for idx, (tool_name, args) in enumerate(tool_args.items(), start=10):
@@ -151,8 +152,8 @@ class TestWebDashboardServer(unittest.TestCase):
         status, _, body = self._get("/api/scenarios")
         self.assertEqual(status, 200)
         data = json.loads(body.decode("utf-8"))
-        self.assertEqual(len(data["scenarios"]), 3)
-        self.assertEqual(len(data["mcp_tools"]), 10)
+        self.assertEqual(len(data["scenarios"]), 4)
+        self.assertEqual(len(data["mcp_tools"]), 11)
 
         status, _, body = self._get("/api/report?scenario=automotive_adas_inversion")
         self.assertEqual(status, 200)
@@ -179,7 +180,7 @@ class TestWebDashboardServer(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
         )
         self.assertEqual(status, 200)
-        self.assertEqual(len(mcp_list["result"]["tools"]), 10)
+        self.assertEqual(len(mcp_list["result"]["tools"]), 11)
 
     def test_404_on_unknown_route(self) -> None:
         with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -263,7 +264,7 @@ class TestCliAndStdioMcp(unittest.TestCase):
         lines = [json.loads(line) for line in res.stdout.strip().splitlines() if line.strip()]
         self.assertEqual(len(lines), 3)
         self.assertEqual(lines[0]["id"], 1)
-        self.assertEqual(len(lines[1]["result"]["tools"]), 10)
+        self.assertEqual(len(lines[1]["result"]["tools"]), 11)
         health_payload = json.loads(lines[2]["result"]["content"][0]["text"])
         self.assertEqual(health_payload["target"]["hostname"], "adas-ecu-01")
 

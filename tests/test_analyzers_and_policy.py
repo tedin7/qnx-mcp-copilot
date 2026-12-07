@@ -101,6 +101,44 @@ class TestAnalyzersScenarios(unittest.TestCase):
         finding_ids = {f["id"] for f in res["findings"]}
         self.assertIn("BUILD_LINUX_EPOLL_PORTING", finding_ids)
 
+    def test_qnx8_breaking_change_guardrails(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            (tmp / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.22)\n"
+                "add_compile_options(-Vgcc_ntoarmle-v7 -D_QNX_SOURCE)\n"
+                "target_link_libraries(app PRIVATE socket)\n",
+                encoding="utf-8",
+            )
+            (tmp / "legacy_qnx7.c").write_text(
+                "#include <sys/sched.h>\n"
+                "#include <sched/aps.h>\n"
+                "void f(void) {\n"
+                "  ClockPeriod(CLOCK_REALTIME, 0, 0, 0);\n"
+                "  sched_setaffinity(0, 0, 0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            engine = QnxCopilotEngine(ReplaySimulatorTransport("automotive_adas_inversion"))
+            res = engine.check_build_matrix(project_dir=str(tmp))
+            finding_ids = {f["id"] for f in res["findings"]}
+            self.assertIn("BUILD_QNX8_DISCONTINUED_APS", finding_ids)
+            self.assertIn("BUILD_QNX8_REMOVED_CLOCKPERIOD", finding_ids)
+            self.assertIn("BUILD_QNX8_32BIT_TARGET_DROPPED", finding_ids)
+            self.assertIn("BUILD_LINUX_SCHED_SETAFFINITY", finding_ids)
+
+    def test_verify_determinism_closed_loop(self) -> None:
+        engine = QnxCopilotEngine(ReplaySimulatorTransport("automotive_adas_inversion"))
+        res = engine.verify_determinism(baseline_scenario="automotive_adas_inversion")
+        self.assertTrue(res["determinism_verified"])
+        self.assertEqual(res["verified"]["target"], "replay:automotive_adas_verified")
+        self.assertEqual(res["verified"]["health_score"], 100)
+        self.assertGreater(res["deltas"]["health_score_delta"], 50)
+        self.assertEqual(res["deltas"]["priority_inversions_resolved"], 1)
+        self.assertEqual(res["deltas"]["deadline_misses_resolved"], 2)
+
 
 class TestCommandPolicyGuard(unittest.TestCase):
     def setUp(self) -> None:

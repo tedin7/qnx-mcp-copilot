@@ -148,6 +148,33 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "qnx_verify_determinism",
+        "description": (
+            "Run a closed-loop before/after determinism verification comparing a "
+            "baseline fault snapshot against a post-fix or live QNX 8.0 target."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "baseline_scenario": {
+                    "type": "string",
+                    "description": (
+                        "Baseline Replay Simulator scenario name (default: "
+                        "automotive_adas_inversion)."
+                    ),
+                },
+                "verified_scenario": {
+                    "type": "string",
+                    "description": (
+                        "Optional post-fix scenario name (defaults to "
+                        "automotive_adas_verified or active live target)."
+                    ),
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -182,6 +209,11 @@ def _dispatch_tool(
             str(arguments["command"])
         ),
         "qnx_incident_report": engine.generate_incident_report,
+        "qnx_verify_determinism": lambda: engine.verify_determinism(
+            baseline_scenario=arguments.get("baseline_scenario")
+            or "automotive_adas_inversion",
+            verified_scenario=arguments.get("verified_scenario"),
+        ),
     }
     if name not in handlers:
         raise KeyError(f"Unknown tool: {name}")
