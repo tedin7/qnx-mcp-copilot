@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import os
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from typing import Any
 
 from .fixtures import SCENARIOS
@@ -21,6 +22,12 @@ from .transports import QnxTransport, ReplaySimulatorTransport
 
 SEVERITY_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
 SEVERITY_PENALTY = {"CRITICAL": 25, "HIGH": 12, "MEDIUM": 5, "LOW": 2}
+
+_OWNER_RE = re.compile(r"pid:(\d+),tid:(\d+)")
+_WAIT_US_RE = re.compile(r"wait_us=(\d+)")
+_CLOCKPERIOD_RE = re.compile(r"\bClockPeriod\s*\(")
+_TARGET32_RE = re.compile(r"(armle-v7|gcc_ntoarm(?!v8|64)|gcc_ntox86(?!_64))")
+_SETAFFINITY_RE = re.compile(r"\bsched_setaffinity\s*\(")
 
 
 class QnxCopilotEngine:
@@ -42,12 +49,12 @@ class QnxCopilotEngine:
             "audit_log_size": len(self.transport.policy_guard.audit_log),
         }
 
-    def target_health(self) -> dict[str, Any]:
+    def target_health(self, _snap: dict[str, Any] | None = None, _parsed: dict[str, Any] | None = None) -> dict[str, Any]:
         """Return parsed TargetInfo and basic resource utilization."""
-        snap = self.transport.fetch_snapshot()
-        info = parse_pidin_info(snap.get("pidin_info", ""))
-        threads = parse_pidin_threads(snap.get("pidin_threads", ""))
-        slog_entries = parse_slog2info(snap.get("slog2", ""))
+        snap = self.transport.fetch_snapshot() if _snap is None else _snap
+        info = _parsed["info"] if _parsed and "info" in _parsed else parse_pidin_info(snap.get("pidin_info", ""))
+        threads = _parsed["threads"] if _parsed and "threads" in _parsed else parse_pidin_threads(snap.get("pidin_threads", ""))
+        slog_entries = _parsed["slog"] if _parsed and "slog" in _parsed else parse_slog2info(snap.get("slog2", ""))
 
         free_pct = (
             round((info.free_mem_kb / info.total_mem_kb) * 100.0, 1)
@@ -93,22 +100,28 @@ class QnxCopilotEngine:
             "processes": processes,
         }
 
-    def detect_priority_inversions(self) -> dict[str, Any]:
+    def detect_priority_inversions(self, _snap: dict[str, Any] | None = None, _parsed: dict[str, Any] | None = None) -> dict[str, Any]:
         """Detect priority inversions where high-prio threads block on lower-prio holders."""
-        snap = self.transport.fetch_snapshot()
-        threads = parse_pidin_threads(snap.get("pidin_threads", ""))
+        snap = self.transport.fetch_snapshot() if _snap is None else _snap
+        threads = _parsed["threads"] if _parsed and "threads" in _parsed else parse_pidin_threads(snap.get("pidin_threads", ""))
         thread_map: dict[tuple[int, int], ThreadRecord] = {
             (t.pid, t.tid): t for t in threads
         }
+        # Pre-sort runnable threads by priority for O(log N + K) preemptor lookup instead of O(N^2).
+        runnable = sorted(
+            (t for t in threads if t.state in ("RUNNING", "READY")),
+            key=lambda t: t.priority,
+        )
+        runnable_prios = [t.priority for t in runnable]
 
         findings: list[Finding] = []
         inversions: list[dict[str, Any]] = []
 
         for waiter in threads:
-            if waiter.state not in {"MUTEX", "CONDVAR"} or not waiter.blocked_on:
+            if waiter.state not in ("MUTEX", "CONDVAR") or not waiter.blocked_on:
                 continue
 
-            owner_match = re.search(r"pid:(\d+),tid:(\d+)", waiter.blocked_on)
+            owner_match = _OWNER_RE.search(waiter.blocked_on)
             if not owner_match:
                 continue
 
@@ -118,12 +131,9 @@ class QnxCopilotEngine:
             if not owner or owner.priority >= waiter.priority:
                 continue
 
-            preemptors = [
-                t
-                for t in threads
-                if owner.priority < t.priority < waiter.priority
-                and t.state in {"RUNNING", "READY"}
-            ]
+            lo = bisect_right(runnable_prios, owner.priority)
+            hi = bisect_left(runnable_prios, waiter.priority)
+            preemptors = runnable[lo:hi]
             severity = "CRITICAL" if preemptors else "HIGH"
             preemptor_names = [f"{p.name}(pid:{p.pid},prio:{p.priority})" for p in preemptors]
 
@@ -177,21 +187,25 @@ class QnxCopilotEngine:
             "findings": [f.to_dict() for f in findings],
         }
 
-    def audit_ipc_channels(self) -> dict[str, Any]:
+    def audit_ipc_channels(self, _snap: dict[str, Any] | None = None, _parsed: dict[str, Any] | None = None) -> dict[str, Any]:
         """Audit QNX MsgSend/MsgReceive IPC channels and REPLY-blocked callers."""
-        snap = self.transport.fetch_snapshot()
+        snap = self.transport.fetch_snapshot() if _snap is None else _snap
         channels = parse_pidin_channels(snap.get("pidin_channels", ""))
-        threads = parse_pidin_threads(snap.get("pidin_threads", ""))
+        threads = _parsed["threads"] if _parsed and "threads" in _parsed else parse_pidin_threads(snap.get("pidin_threads", ""))
 
-        reply_blocked = [t for t in threads if t.state == "REPLY"]
+        reply_by_prefix: dict[str, list[ThreadRecord]] = defaultdict(list)
+        for t in threads:
+            if t.state == "REPLY" and t.blocked_on:
+                parts = t.blocked_on.split(":", 2)
+                if len(parts) >= 2:
+                    reply_by_prefix[f"{parts[0]}:{parts[1]}"].append(t)
         findings: list[Finding] = []
         congested: list[dict[str, Any]] = []
 
         for ch in channels:
+            prefix = f"{ch.pid}:{ch.chid}"
             waiting_clients = [
-                t
-                for t in reply_blocked
-                if t.blocked_on and t.blocked_on.startswith(f"{ch.pid}:{ch.chid}")
+                t for t in reply_by_prefix.get(prefix, ()) if t.blocked_on and t.blocked_on.startswith(prefix)
             ]
             is_congested = ch.queue_depth >= 8 or ch.avg_wait_us >= 5000.0 or len(waiting_clients) >= 3
             if not is_congested:
@@ -243,10 +257,10 @@ class QnxCopilotEngine:
             "findings": [f.to_dict() for f in findings],
         }
 
-    def correlate_slog2(self) -> dict[str, Any]:
+    def correlate_slog2(self, _snap: dict[str, Any] | None = None, _parsed: dict[str, Any] | None = None) -> dict[str, Any]:
         """Parse and correlate slog2info entries by severity and subsystem."""
-        snap = self.transport.fetch_snapshot()
-        entries = parse_slog2info(snap.get("slog2", ""))
+        snap = self.transport.fetch_snapshot() if _snap is None else _snap
+        entries = _parsed["slog"] if _parsed and "slog" in _parsed else parse_slog2info(snap.get("slog2", ""))
         counts = Counter(e.severity for e in entries)
         findings: list[Finding] = []
 
@@ -283,10 +297,10 @@ class QnxCopilotEngine:
             "findings": [f.to_dict() for f in findings],
         }
 
-    def diff_memory_leaks(self) -> dict[str, Any]:
+    def diff_memory_leaks(self, _snap: dict[str, Any] | None = None, _parsed: dict[str, Any] | None = None) -> dict[str, Any]:
         """Diff two pidin mem snapshots (t0 vs t1) and check physical memory pressure."""
-        snap = self.transport.fetch_snapshot()
-        info = parse_pidin_info(snap.get("pidin_info", ""))
+        snap = self.transport.fetch_snapshot() if _snap is None else _snap
+        info = _parsed["info"] if _parsed and "info" in _parsed else parse_pidin_info(snap.get("pidin_info", ""))
         mem_t0 = parse_pidin_mem(snap.get("pidin_mem_t0", ""))
         mem_t1 = parse_pidin_mem(snap.get("pidin_mem_t1", ""))
 
@@ -360,9 +374,9 @@ class QnxCopilotEngine:
             "findings": [f.to_dict() for f in findings],
         }
 
-    def scan_trace_anomalies(self) -> dict[str, Any]:
+    def scan_trace_anomalies(self, _snap: dict[str, Any] | None = None) -> dict[str, Any]:
         """Scan `traceprinter` kernel trace events for deadline misses, IRQ storms, and stalls."""
-        snap = self.transport.fetch_snapshot()
+        snap = self.transport.fetch_snapshot() if _snap is None else _snap
         events = parse_traceprinter(snap.get("trace", ""))
         findings: list[Finding] = []
 
@@ -406,9 +420,12 @@ class QnxCopilotEngine:
 
         slow_ipc = []
         for e in events:
-            m_wait = re.search(r"wait_us=(\d+)", e.detail)
-            if m_wait and int(m_wait.group(1)) >= 5000:
-                slow_ipc.append((e, int(m_wait.group(1))))
+            if "wait_us=" in e.detail:
+                m_wait = _WAIT_US_RE.search(e.detail)
+                if m_wait:
+                    w = int(m_wait.group(1))
+                    if w >= 5000:
+                        slow_ipc.append((e, w))
         if slow_ipc:
             findings.append(
                 Finding(
@@ -434,7 +451,7 @@ class QnxCopilotEngine:
             "findings": [f.to_dict() for f in findings],
         }
 
-    def check_build_matrix(self, project_dir: str | None = None) -> dict[str, Any]:
+    def check_build_matrix(self, project_dir: str | None = None, _snap: dict[str, Any] | None = None) -> dict[str, Any]:
         """Inspect QNX SDP 8.0 build files for qcc/arch flags and Linux->QNX porting pitfalls."""
         files: dict[str, str] = {}
         source_mode = "snapshot"
@@ -455,7 +472,7 @@ class QnxCopilotEngine:
                             except OSError:
                                 continue
         else:
-            snap = self.transport.fetch_snapshot()
+            snap = self.transport.fetch_snapshot() if _snap is None else _snap
             files = dict(snap.get("build_files", {}))
 
         findings: list[Finding] = []
@@ -532,7 +549,7 @@ class QnxCopilotEngine:
                         ],
                     )
                 )
-            if re.search(r"\bClockPeriod\s*\(", combined):
+            if _CLOCKPERIOD_RE.search(combined):
                 findings.append(
                     Finding(
                         id="BUILD_QNX8_REMOVED_CLOCKPERIOD",
@@ -545,11 +562,11 @@ class QnxCopilotEngine:
                             "Replace ClockPeriod() with clock_gettime(), ClockCycles(), or timer_create()",
                         ],
                         affected_entities=[
-                            k for k, v in files.items() if re.search(r"\bClockPeriod\s*\(", v)
+                            k for k, v in files.items() if _CLOCKPERIOD_RE.search(v)
                         ],
                     )
                 )
-            if re.search(r"(armle-v7|gcc_ntoarm(?!v8|64)|gcc_ntox86(?!_64))", combined):
+            if _TARGET32_RE.search(combined):
                 findings.append(
                     Finding(
                         id="BUILD_QNX8_32BIT_TARGET_DROPPED",
@@ -562,13 +579,11 @@ class QnxCopilotEngine:
                             "Target 64-bit QNX 8.0 toolchains: qcc -Vgcc_ntoaarch64le, -Vgcc_ntox86_64, or -Vgcc_ntoriscv64",
                         ],
                         affected_entities=[
-                            k
-                            for k, v in files.items()
-                            if re.search(r"(armle-v7|gcc_ntoarm(?!v8|64)|gcc_ntox86(?!_64))", v)
+                            k for k, v in files.items() if _TARGET32_RE.search(v)
                         ],
                     )
                 )
-            if re.search(r"\bsched_setaffinity\s*\(", combined):
+            if _SETAFFINITY_RE.search(combined):
                 findings.append(
                     Finding(
                         id="BUILD_LINUX_SCHED_SETAFFINITY",
@@ -581,7 +596,7 @@ class QnxCopilotEngine:
                             "Replace sched_setaffinity() with ThreadCtl(_NTO_TCTL_RUNMASK, ...)",
                         ],
                         affected_entities=[
-                            k for k, v in files.items() if re.search(r"\bsched_setaffinity\s*\(", v)
+                            k for k, v in files.items() if _SETAFFINITY_RE.search(v)
                         ],
                     )
                 )
@@ -594,14 +609,20 @@ class QnxCopilotEngine:
         }
 
     def generate_incident_report(self) -> dict[str, Any]:
-        """Run all analyzers, score target health 0-100, and build Markdown report."""
-        health = self.target_health()
-        prio = self.detect_priority_inversions()
-        ipc = self.audit_ipc_channels()
-        slog = self.correlate_slog2()
-        mem = self.diff_memory_leaks()
-        trace = self.scan_trace_anomalies()
-        build = self.check_build_matrix()
+        """Run all analyzers on a single fetched snapshot, score target health 0-100, and build Markdown report."""
+        snap = self.transport.fetch_snapshot()
+        parsed = {
+            "info": parse_pidin_info(snap.get("pidin_info", "")),
+            "threads": parse_pidin_threads(snap.get("pidin_threads", "")),
+            "slog": parse_slog2info(snap.get("slog2", "")),
+        }
+        health = self.target_health(_snap=snap, _parsed=parsed)
+        prio = self.detect_priority_inversions(_snap=snap, _parsed=parsed)
+        ipc = self.audit_ipc_channels(_snap=snap, _parsed=parsed)
+        slog = self.correlate_slog2(_snap=snap, _parsed=parsed)
+        mem = self.diff_memory_leaks(_snap=snap, _parsed=parsed)
+        trace = self.scan_trace_anomalies(_snap=snap)
+        build = self.check_build_matrix(_snap=snap)
 
         raw_findings = (
             prio["findings"]
