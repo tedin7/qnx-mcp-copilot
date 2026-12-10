@@ -107,12 +107,8 @@ class QnxCopilotEngine:
         thread_map: dict[tuple[int, int], ThreadRecord] = {
             (t.pid, t.tid): t for t in threads
         }
-        # Pre-sort runnable threads by priority for O(log N + K) preemptor lookup instead of O(N^2).
-        runnable = sorted(
-            (t for t in threads if t.state in ("RUNNING", "READY")),
-            key=lambda t: t.priority,
-        )
-        runnable_prios = [t.priority for t in runnable]
+        runnable: list[ThreadRecord] | None = None
+        runnable_prios: list[int] | None = None
 
         findings: list[Finding] = []
         inversions: list[dict[str, Any]] = []
@@ -131,6 +127,12 @@ class QnxCopilotEngine:
             if not owner or owner.priority >= waiter.priority:
                 continue
 
+            if runnable is None:
+                runnable = sorted(
+                    (t for t in threads if t.state in ("RUNNING", "READY")),
+                    key=lambda t: t.priority,
+                )
+                runnable_prios = [t.priority for t in runnable]
             lo = bisect_right(runnable_prios, owner.priority)
             hi = bisect_left(runnable_prios, waiter.priority)
             preemptors = runnable[lo:hi]
